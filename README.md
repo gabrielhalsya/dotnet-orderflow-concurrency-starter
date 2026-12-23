@@ -1,8 +1,8 @@
-# Order Management System (OMS) Enterprise Solution
+# Order Management System (OMS) — .NET 10 Reference Project
 
-A production-ready prototype solution for an **Order Management System (OMS)** architected with **.NET 8/10, C#, ASP.NET Core REST API, Blazor Interactive Server, Tailwind CSS, PostgreSQL, and Redis**.
+A portfolio/reference implementation of an **Order Management System (OMS)** built with **.NET 10, C#, ASP.NET Core REST API, Blazor Interactive Server, Tailwind CSS, PostgreSQL, and Redis**. It demonstrates inventory concurrency, idempotency, order-state integrity, and layered architecture; it is not a security certification or a turnkey production deployment.
 
-This system is engineered specifically to eliminate **inventory race conditions, double-submission anomalies, and state machine integrity violations** under high concurrent write loads.
+The reference implementation demonstrates controls intended to mitigate **inventory race conditions, duplicate submissions, and invalid order-state transitions** under concurrent write loads.
 
 ---
 
@@ -18,22 +18,22 @@ This system is engineered specifically to eliminate **inventory race conditions,
 ### ADR 2: Distributed Cache & Locking — Redis & RedLock
 * **Decision**: Deploy Redis 7 paired with `StackExchange.Redis` and `RedLock.net`.
 * **Justification**:
-  1. **Sub-Millisecond Idempotency Store**: Redis serves as a fast key-value store caching request state (`Processing`, `Completed`, `Failed`) and serialized RFC 7807 payloads with configurable TTLs (e.g., 24 hours).
-  2. **Distributed Mutual Exclusion (RedLock Algorithm)**: Guarantees that simultaneous requests with the exact same `Idempotency-Key` arriving at distinct API worker nodes within the same millisecond are serialized or rejected immediately.
+  1. **Fast Idempotency Store**: Redis serves as a key-value store caching request state (`Processing`, `Completed`, `Failed`) and serialized successful order responses with explicit TTLs (24 hours for processing/completed records; one hour for known pre-commit failures).
+  2. **Distributed Coordination (RedLock.net)**: Provides a time-bounded, cross-instance coordination lease for requests using the same idempotency key. It is an additional guard, not the source of transactional correctness; database transactions and atomic stock updates remain responsible for inventory invariants.
 
 ### ADR 3: Solution Architecture — Clean Architecture
 * **Decision**: Decompose the system into four concentric Clean Architecture layers:
   * `Oms.Domain`: Enterprise entities (`Order`, `Product`, `User`), domain exceptions, state machine transition rules, repository interfaces. Zero external infrastructure dependencies.
   * `Oms.Application`: Use cases, CQRS services, DTOs, FluentValidation validators, idempotency & lock abstractions.
   * `Oms.Infrastructure`: EF Core `OmsDbContext`, PostgreSQL repositories, RedLock distributed locking, Redis caching, BCrypt hashing, JWT token generation.
-  * `Oms.Api`: REST controllers, Serilog structured logging, `X-Correlation-ID` middleware, RFC 7807 global exception handling, Swagger OpenAPI with JWT Bearer auth.
+  * `Oms.Api`: REST controllers, Serilog structured logging, `X-Correlation-ID` middleware, RFC 7807 global exception handling, development-only Swagger OpenAPI with JWT Bearer auth.
 
 ### ADR 4: Frontend Framework — Blazor Web App & Tailwind CSS RCL
 * **Decision**: Blazor Interactive Server consuming a standalone **Razor Class Library (RCL)** `Oms.UI.Components` styled exclusively with **Tailwind CSS** (zero Bootstrap).
 * **Justification**:
   * Clean component reuse: `DataTable<T>`, `ModalDialog`, `StatusChip`, `StockIndicator`, `ActionButton`, `AlertBadge`.
   * Type-safe C# data binding across the entire stack.
-  * Role-Based Access Control (RBAC) enforced seamlessly in the UI via `<AuthorizeView Roles="Admin">` and cascading authentication state.
+  * The UI uses cascading authentication state and role-aware rendering; authorization is independently enforced by API controller policies.
 
 ---
 
@@ -86,8 +86,8 @@ This system is engineered specifically to eliminate **inventory race conditions,
      ```
   2. If the update statement returns `0 rows affected`, the stock is insufficient or the product was not found.
   3. Product IDs are always sorted beforehand to prevent database deadlocks across multi-item orders.
-  4. Any previously deducted items in a multi-item batch are automatically compensated if any subsequent item fails.
-* **Guarantee**: Stock never drops below 0 under any level of parallel concurrency.
+  4. All relational stock decrements and order writes run in one database transaction. A failed order rolls the transaction back, which also rolls back earlier decrements. The non-relational in-memory test provider has no transaction support, so tests use explicit stock compensation.
+* **Invariant**: The conditional SQL update prevents a decrement when available stock is below the requested quantity. Database transaction boundaries keep the stock changes consistent with the order write.
 
 ### Scenario B: Concurrent Order Status Update (Optimistic Concurrency)
 * **Problem**: Two administrators view an order in `Pending` status. Admin A clicks "Confirm" at the same instant Admin B clicks "Cancel".
@@ -100,10 +100,12 @@ This system is engineered specifically to eliminate **inventory race conditions,
 ### Scenario C: Idempotent Order Creation Under Race Conditions
 * **Problem**: A network lag causes a client or payment gateway to send duplicate POST requests with the identical `Idempotency-Key` at the exact same millisecond.
 * **Mechanism**:
-  1. The API acquires a distributed lock via RedLock.net keyed on `lock:order:idempotency:{key}`.
-  2. The duplicate request cannot acquire the lock while the first is in progress and immediately receives a **409 Conflict** (`IDEMPOTENCY_CONFLICT`).
-  3. Once the first request completes, its serialized response is stored in Redis with a 24-hour TTL.
-  4. Subsequent duplicate requests find the completed record and return the cached `OrderResponseDto` with HTTP 201/200 without deducting inventory stock a second time.
+  1. The API hashes a customer-scoped idempotency key, acquires a time-bounded RedLock.net lease, and checks the stored request state.
+  2. A concurrent request that cannot acquire the lock, or that finds the same key already in `Processing`, receives **409 Conflict** (`IDEMPOTENCY_CONFLICT`).
+  3. The key is hashed and scoped to the authenticated customer, so equal keys from different customers cannot collide or return another customer's order.
+  4. A canonical request fingerprint is stored with the result; reusing a key with a different payload returns 409 Conflict.
+  5. Once the first request completes, its serialized response is stored in Redis with a 24-hour TTL. Same-customer replays with the same payload return the cached order without deducting inventory again.
+  6. If the database commit may have succeeded but the completion record cannot be saved, the record remains `Processing`. This intentionally blocks retries rather than risk a duplicate order; the order and Redis record must be reconciled by an operator.
 
 ---
 
@@ -138,14 +140,20 @@ This system is engineered specifically to eliminate **inventory race conditions,
 
 ---
 
-## 5. Pre-Seeded Accounts & Test Credentials
+## 5. Authentication & Administrator Provisioning
 
-The database seeds automatically on startup with the following accounts:
+- Public registration always creates a **Customer** account. The API DTO does not accept a client-selected role; unexpected `role` fields are ignored.
+- Administrator privileges are assigned only by a trusted database operator after the account has been registered.
+- No default administrator/customer accounts or passwords are seeded. Removing seed code does not delete accounts already stored in an existing PostgreSQL volume; inspect and manage any data created by an earlier checkout before reusing that volume.
+- Registration requires a password of at least 12 characters and no more than 72 UTF-8 bytes (the BCrypt input limit). Login also rejects inputs longer than 72 UTF-8 bytes so passwords are not silently truncated by BCrypt.
 
-| Role | Email | Password | Purpose |
-| :--- | :--- | :--- | :--- |
-| **Administrator** | `admin@oms.com` | `Admin123!` | Access to Admin Dashboard, State Machine Patching, Stock Controls |
-| **Customer** | `customer@oms.com` | `Customer123!` | Access to Storefront, Cart, Checkout, and Order History |
+To promote an existing account, use a trusted database administration session:
+
+```bash
+psql "$DATABASE_URL" -v email='operator@example.com' -f scripts/promote-user-to-admin.sql
+```
+
+Review the affected-row count; exactly one existing Customer account should be updated. The user must sign out and sign in again to receive a JWT containing the updated role. Never expose database credentials or this operation through a public endpoint.
 
 ---
 
@@ -158,34 +166,45 @@ Orchestrates PostgreSQL, Redis, REST API, and Blazor Web App in containers.
 # Navigate to the solution folder
 cd OmsSolution
 
-# Build and start all 4 services
-docker-compose up --build
+# Create local-only secrets (the populated .env file is git-ignored)
+cp .env.example .env
+# Edit .env and set unique values. Generate each secret with: openssl rand -hex 32
+
+# Build and start all services
+docker compose up --build
 ```
 
 #### Running Endpoints:
 * **Swagger / REST API**: [http://localhost:5000/swagger](http://localhost:5000/swagger)
 * **Blazor UI Web App**: [http://localhost:5001](http://localhost:5001)
-* **PostgreSQL Database**: `localhost:5432` (`oms_db` / `postgres` / `postgres`)
-* **Redis Cache**: `localhost:6379`
+* **PostgreSQL Database**: `127.0.0.1:5432` (credentials from `.env`)
+* **Redis Cache**: `127.0.0.1:6379` (password from `.env`)
+
+The Compose ports are bound to host loopback only. Swagger is enabled only in the Development environment. The API fails startup outside Development/Testing if database initialization or product seeding fails. This starter currently uses EF Core `EnsureCreated` for schema bootstrap; introduce reviewed, versioned migrations before evolving a long-lived production database. Do not expose this development Compose configuration directly to the public internet.
 
 ---
 
 ### Option B: Running Locally via .NET CLI
 
-Ensure .NET 8 or .NET 10 SDK is installed.
+Ensure the .NET 10 SDK is installed. Configure secrets with .NET User Secrets; do not put credentials in tracked JSON files.
 
 ```bash
 # Navigate to OmsSolution root
 cd OmsSolution
 
-# 1. Start background PostgreSQL & Redis (e.g. via Docker)
-docker run -d --name oms-postgres -p 5432:5432 -e POSTGRES_DB=oms_db -e POSTGRES_PASSWORD=postgres postgres:16-alpine
-docker run -d --name oms-redis -p 6379:6379 redis:7-alpine
+# 1. Initialize local User Secrets once (replace placeholders with your local values)
 
-# 2. Run the REST API (Terminal 1)
+dotnet user-secrets set "ConnectionStrings:Postgres" "Host=localhost;Port=5432;Database=oms_db;Username=oms_app;Password=<your-local-password>;" --project src/Oms.Api
+dotnet user-secrets set "ConnectionStrings:Redis" "localhost:6379,password=<your-local-redis-password>" --project src/Oms.Api
+dotnet user-secrets set "JwtSettings:SecretKey" "<output-of-openssl-rand-hex-32>" --project src/Oms.Api
+
+# 2. Start only PostgreSQL and Redis from Compose (or provide equivalent services).
+docker compose up -d postgres redis
+
+# 3. Run the REST API (Terminal 1)
 dotnet run --project src/Oms.Api
 
-# 3. Run the Blazor Web App (Terminal 2)
+# 4. Run the Blazor Web App (Terminal 2)
 dotnet run --project src/Oms.UI.Web
 ```
 
@@ -193,7 +212,7 @@ dotnet run --project src/Oms.UI.Web
 
 ### Option C: Running the Automated Test Suite
 
-The test suite contains 17 automated tests, including the **mandatory 15-thread parallel concurrency test** using `Task.WhenAll`.
+The automated test suite covers the **15-request parallel concurrency scenario**, customer-scoped idempotency, payload fingerprint conflicts, state-machine transitions, cancellation, and the registration privilege-escalation regression.
 
 ```bash
 cd OmsSolution
@@ -214,14 +233,34 @@ dotnet test tests/Oms.Tests --logger "console;verbosity=detailed"
    * Asserts illegal jump (e.g., `Pending` directly to `Delivered`) produces RFC 7807 422 error with code `INVALID_STATE_TRANSITION`.
 6. `CancelOrder_RestoresInventoryStock_AndRejectsDoubleCancellation`:
    * Verifies automatic stock restoration and rejection of double-cancellation attempts.
+7. `Registration_IgnoresClientSuppliedAdminRole_AndCreatesCustomer`:
+   * Sends a forged `role: Admin` field and verifies the new account remains a Customer and cannot create products.
+8. `SameIdempotencyKey_IsScopedToEachCustomer`:
+   * Reuses one client key for two customers and verifies they receive separate orders.
+9. `ReusingIdempotencyKeyWithDifferentPayload_ReturnsConflict`:
+   * Reuses one customer's key with a changed order payload, verifies a 409 conflict, then confirms the original completed request remains replayable.
+10. `FailedMultiItemOrder_RestoresEarlierInMemoryStockDeduction`:
+   * Forces a later line item to fail and verifies an earlier stock deduction is restored by the non-relational test-provider fallback.
 
 ---
+
+
+### Security configuration notes
+
+- `JwtSettings:SecretKey` is mandatory and must contain at least 32 bytes of cryptographically random data. The API fails fast if it is missing or too short.
+- `ConnectionStrings:Postgres` is mandatory when PostgreSQL is selected. There is no hard-coded database password fallback.
+- PostgreSQL is the default database provider. The InMemory provider and in-process Redis fallbacks are permitted only in Development/Testing. Redis is required in every other environment for shared idempotency and locking; those environments fail closed if Redis is absent or unavailable.
+- CORS is disabled unless exact origins are listed under `Cors:AllowedOrigins`. In non-Development environments, configured CORS origins must use HTTPS.
+- Swagger is enabled only when `ASPNETCORE_ENVIRONMENT=Development`.
+- Public deployments must terminate TLS at a correctly configured HTTPS reverse proxy and must not expose the development Compose ports or development Swagger endpoint.
+- For a separate browser-hosted frontend that calls the API directly, configure only its exact origin (for example, `Cors__AllowedOrigins__0=http://localhost:5126` for the local UI launch profile or `http://localhost:5001` for the Compose UI). The Blazor server's server-to-server API calls do not require browser CORS.
+- Redis lock leases are time-bounded coordination aids, not a substitute for database transactions. If an order commit may have succeeded but its Redis completion record could not be persisted, its idempotency record is deliberately left in `Processing` for manual reconciliation rather than allowing a potentially duplicate retry.
 
 ## 7. REST API Endpoints Specification
 
 | Method | Endpoint | Authorization | Description |
 | :--- | :--- | :--- | :--- |
-| `POST` | `/api/auth/register` | Anonymous | Register a new User (Admin or Customer) |
+| `POST` | `/api/auth/register` | Anonymous | Register a Customer account (role is assigned server-side) |
 | `POST` | `/api/auth/login` | Anonymous | Authenticate and obtain JWT Bearer Token |
 | `GET` | `/api/auth/me` | Bearer | Inspect current user token claims |
 | `GET` | `/api/products` | Anonymous | List product catalog with live stock counts |
@@ -243,4 +282,4 @@ dotnet test tests/Oms.Tests --logger "console;verbosity=detailed"
 3. **My Orders (`/my-orders`)**: Historical and active order tracking with line items and customer self-cancellation.
 4. **Admin Orders Dashboard (`/admin/orders`)**: State machine transition buttons (Confirm, Ship, Deliver, Cancel) with visual concurrency tokens.
 5. **Admin Inventory (`/admin/inventory`)**: Product stock adjustment modal with real-time feedback.
-6. **Authentication (`/login`, `/register`)**: Quick demo credential buttons (`⚡ Admin User`, `⚡ Customer User`).
+6. **Authentication (`/login`, `/register`)**: Customer self-registration and JWT sign-in. Administrator role provisioning is an operator-only database action.

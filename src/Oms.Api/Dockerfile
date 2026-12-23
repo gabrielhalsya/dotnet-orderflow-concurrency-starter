@@ -19,6 +19,8 @@ WORKDIR /app
 COPY --from=build /app/publish .
 
 ENV ASPNETCORE_URLS=http://+:5000
+USER $APP_UID
+
 EXPOSE 5000
 
 ENTRYPOINT ["dotnet", "Oms.Api.dll"]

@@ -21,6 +21,7 @@ public class CustomWebApplicationFactory : WebApplicationFactory<Program>
         builder.UseEnvironment("Testing");
         builder.UseSetting("DatabaseProvider", "InMemory");
         builder.UseSetting("InMemoryDbName", DatabaseName);
+        builder.UseSetting("JwtSettings:SecretKey", "TEST_ONLY_SIGNING_SECRET_DO_NOT_USE_OUTSIDE_TESTS_0123456789");
 
         builder.ConfigureServices(services =>
         {

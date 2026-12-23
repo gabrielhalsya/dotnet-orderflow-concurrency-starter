@@ -11,10 +11,10 @@ namespace Oms.Infrastructure.Auth;
 public class JwtOptions
 {
     public const string SectionName = "JwtSettings";
-    public string SecretKey { get; set; } = "YourSuperSecretKeyForOmsSystemThatIsAtLeast32BytesLong!";
-    public string Issuer { get; set; } = "OmsApi";
-    public string Audience { get; set; } = "OmsClients";
-    public int ExpiryMinutes { get; set; } = 480;
+    public string SecretKey { get; set; } = string.Empty;
+    public string Issuer { get; set; } = string.Empty;
+    public string Audience { get; set; } = string.Empty;
+    public int ExpiryMinutes { get; set; } = 60;
 }
 
 public class JwtTokenGenerator : IJwtTokenGenerator

@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Oms.Application.Common;
@@ -41,61 +43,89 @@ public class OrderService : IOrderService
         CancellationToken cancellationToken = default)
     {
         IDistributedLockHandle? lockHandle = null;
-
-        if (!string.IsNullOrWhiteSpace(idempotencyKey))
-        {
-            // Scenario C: Distributed Lock on Idempotency-Key
-            var lockKey = $"lock:order:idempotency:{idempotencyKey}";
-            lockHandle = await _lockService.TryAcquireLockAsync(
-                lockKey,
-                expiryTime: TimeSpan.FromSeconds(30),
-                waitTime: TimeSpan.FromSeconds(10),
-                retryTime: TimeSpan.FromMilliseconds(200),
-                cancellationToken);
-
-            if (lockHandle == null || !lockHandle.IsAcquired)
-            {
-                _logger.LogWarning("Concurrent request detected for idempotency key {IdempotencyKey}", idempotencyKey);
-                throw new DuplicateIdempotencyRequestException(
-                    idempotencyKey,
-                    "A request with this idempotency key is currently being processed by another worker.");
-            }
-
-            // Check if this idempotency key was already completed
-            var existingRecord = await _idempotencyStore.GetAsync(idempotencyKey, cancellationToken);
-            if (existingRecord != null)
-            {
-                if (existingRecord.Status == IdempotencyStatus.Completed && !string.IsNullOrEmpty(existingRecord.ResponsePayload))
-                {
-                    _logger.LogInformation("Returning cached idempotent response for key {IdempotencyKey}", idempotencyKey);
-                    var cachedDto = JsonSerializer.Deserialize<OrderResponseDto>(existingRecord.ResponsePayload);
-                    if (cachedDto != null)
-                        return cachedDto;
-                }
-                else if (existingRecord.Status == IdempotencyStatus.Processing)
-                {
-                    _logger.LogWarning("Idempotency key {IdempotencyKey} is still in processing state", idempotencyKey);
-                    throw new DuplicateIdempotencyRequestException(
-                        idempotencyKey,
-                        "A request with this idempotency key is already in progress.");
-                }
-            }
-
-            // Record as Processing
-            await _idempotencyStore.SetAsync(
-                idempotencyKey,
-                new IdempotencyRecord(idempotencyKey, IdempotencyStatus.Processing, null, null, DateTime.UtcNow),
-                TimeSpan.FromHours(24),
-                cancellationToken);
-        }
+        string? idempotencyStorageKey = null;
+        string? requestFingerprint = null;
+        var commitMayHaveSucceeded = false;
+        var ownsIdempotencyProcessingRecord = false;
+        var rollbackOrCompensationSucceeded = true;
+        var deductedItems = new List<(Guid ProductId, int Quantity)>();
 
         try
         {
+            if (!string.IsNullOrWhiteSpace(idempotencyKey))
+            {
+                // Scope keys to the authenticated customer to prevent cross-customer cache collisions.
+                idempotencyStorageKey = CreateScopedIdempotencyKey(request.CustomerId, idempotencyKey);
+                requestFingerprint = CreateRequestFingerprint(request);
+
+                var lockKey = $"lock:order:idempotency:{idempotencyStorageKey}";
+                lockHandle = await _lockService.TryAcquireLockAsync(
+                    lockKey,
+                    expiryTime: TimeSpan.FromMinutes(5),
+                    waitTime: TimeSpan.FromSeconds(10),
+                    retryTime: TimeSpan.FromMilliseconds(200),
+                    cancellationToken);
+
+                if (lockHandle == null || !lockHandle.IsAcquired)
+                {
+                    _logger.LogWarning("Concurrent request detected for idempotency key scope {IdempotencyKeyScope}", idempotencyStorageKey);
+                    throw new DuplicateIdempotencyRequestException(
+                        idempotencyStorageKey,
+                        "A request with this idempotency key is currently being processed by another worker.");
+                }
+
+                var existingRecord = await _idempotencyStore.GetAsync(idempotencyStorageKey, cancellationToken);
+                if (existingRecord != null)
+                {
+                    if (!string.Equals(existingRecord.RequestFingerprint, requestFingerprint, StringComparison.Ordinal))
+                    {
+                        throw new DuplicateIdempotencyRequestException(
+                            idempotencyStorageKey,
+                            "This idempotency key has already been used with a different order payload.");
+                    }
+
+                    switch (existingRecord.Status)
+                    {
+                        case IdempotencyStatus.Completed:
+                        {
+                            if (string.IsNullOrWhiteSpace(existingRecord.ResponsePayload))
+                            {
+                                throw new InvalidOperationException(
+                                    "The stored idempotency result is incomplete. Manual reconciliation is required before retrying this order.");
+                            }
+
+                            var cachedDto = JsonSerializer.Deserialize<OrderResponseDto>(existingRecord.ResponsePayload);
+                            return cachedDto ?? throw new InvalidOperationException(
+                                "The stored idempotency result is invalid. Manual reconciliation is required before retrying this order.");
+                        }
+
+                        case IdempotencyStatus.Processing:
+                            _logger.LogWarning("Idempotency key scope {IdempotencyKeyScope} is still processing", idempotencyStorageKey);
+                            throw new DuplicateIdempotencyRequestException(
+                                idempotencyStorageKey,
+                                "A request with this idempotency key is already in progress or requires reconciliation.");
+
+                        case IdempotencyStatus.Failed:
+                            // A known pre-commit failure can be retried with the same payload.
+                            break;
+
+                        default:
+                            throw new InvalidOperationException("The stored idempotency status is unknown; manual reconciliation is required.");
+                    }
+                }
+
+                await _idempotencyStore.SetAsync(
+                    idempotencyStorageKey,
+                    new IdempotencyRecord(idempotencyStorageKey, IdempotencyStatus.Processing, null, null, DateTime.UtcNow, requestFingerprint),
+                    TimeSpan.FromHours(24),
+                    cancellationToken);
+                ownsIdempotencyProcessingRecord = true;
+            }
+
             var productIds = request.Items.Select(i => i.ProductId).Distinct().ToList();
             var products = await _productRepository.GetByIdsAsync(productIds, cancellationToken);
             var productMap = products.ToDictionary(p => p.Id);
 
-            // Verify all requested products exist
             foreach (var item in request.Items)
             {
                 if (!productMap.ContainsKey(item.ProductId))
@@ -104,18 +134,14 @@ public class OrderService : IOrderService
                 }
             }
 
-            // Scenario A: Concurrent Stock Deduction
-            // Order items by ProductId to prevent deadlocks across concurrent orders containing multiple products
+            // Stable ordering reduces deadlocks when different orders contain overlapping products.
             var sortedItems = request.Items.OrderBy(i => i.ProductId).ToList();
-            var deductedItems = new List<(Guid ProductId, int Quantity)>();
-
             await _unitOfWork.BeginTransactionAsync(cancellationToken);
 
             try
             {
                 foreach (var item in sortedItems)
                 {
-                    // Atomic conditional deduction at DB level
                     var deducted = await _productRepository.DeductStockAtomicAsync(
                         item.ProductId,
                         item.Quantity,
@@ -125,16 +151,15 @@ public class OrderService : IOrderService
                     {
                         var currentProduct = await _productRepository.GetByIdAsync(item.ProductId, cancellationToken);
                         var available = currentProduct?.StockQuantity ?? 0;
-                        _logger.LogWarning("Stock deduction failed for product {ProductId}. Requested: {Qty}, Available: {Avail}",
+                        _logger.LogWarning(
+                            "Stock deduction failed for product {ProductId}. Requested: {Qty}, Available: {Avail}",
                             item.ProductId, item.Quantity, available);
-
                         throw new InsufficientStockException(item.ProductId, item.Quantity, available);
                     }
 
                     deductedItems.Add((item.ProductId, item.Quantity));
                 }
 
-                // Construct Order and OrderItems
                 var orderItems = request.Items.Select(item =>
                 {
                     var product = productMap[item.ProductId];
@@ -154,17 +179,20 @@ public class OrderService : IOrderService
 
                 await _orderRepository.AddAsync(order, cancellationToken);
                 await _unitOfWork.SaveChangesAsync(cancellationToken);
+
+                // Once commit is attempted, its outcome can be ambiguous after a connection failure.
+                // Keep the idempotency record in Processing rather than risk a duplicate order.
+                commitMayHaveSucceeded = true;
                 await _unitOfWork.CommitTransactionAsync(cancellationToken);
 
                 var responseDto = MapToResponseDto(order);
 
-                // Cache successful response in Redis Idempotency Store
-                if (!string.IsNullOrWhiteSpace(idempotencyKey))
+                if (idempotencyStorageKey != null)
                 {
                     var payload = JsonSerializer.Serialize(responseDto);
                     await _idempotencyStore.SetAsync(
-                        idempotencyKey,
-                        new IdempotencyRecord(idempotencyKey, IdempotencyStatus.Completed, 201, payload, DateTime.UtcNow),
+                        idempotencyStorageKey,
+                        new IdempotencyRecord(idempotencyStorageKey, IdempotencyStatus.Completed, 201, payload, DateTime.UtcNow, requestFingerprint),
                         TimeSpan.FromHours(24),
                         cancellationToken);
                 }
@@ -173,32 +201,68 @@ public class OrderService : IOrderService
             }
             catch (Exception ex)
             {
-                await _unitOfWork.RollbackTransactionAsync(cancellationToken);
-
-                // Compensate any atomic stock deductions if transaction failed before commit
-                foreach (var (productId, quantity) in deductedItems)
+                if (!commitMayHaveSucceeded)
                 {
                     try
                     {
-                        await _productRepository.RestoreStockAtomicAsync(productId, quantity, cancellationToken);
+                        await _unitOfWork.RollbackTransactionAsync(CancellationToken.None);
                     }
-                    catch (Exception restoreEx)
+                    catch (Exception rollbackException)
                     {
-                        _logger.LogError(restoreEx, "Failed to restore stock during compensation for product {ProductId}", productId);
+                        rollbackOrCompensationSucceeded = false;
+                        _logger.LogError(rollbackException, "Order transaction rollback failed; idempotency state will remain Processing.");
+                    }
+
+                    // Relational providers roll back stock deductions with the database transaction.
+                    // The InMemory test provider has no transactions, so it needs explicit compensation.
+                    if (!_unitOfWork.SupportsTransactions)
+                    {
+                        foreach (var (productId, quantity) in deductedItems)
+                        {
+                            try
+                            {
+                                var restored = await _productRepository.RestoreStockAtomicAsync(productId, quantity, CancellationToken.None);
+                                if (!restored)
+                                {
+                                    rollbackOrCompensationSucceeded = false;
+                                    _logger.LogError("Stock compensation did not restore product {ProductId} after order failure.", productId);
+                                }
+                            }
+                            catch (Exception restoreException)
+                            {
+                                rollbackOrCompensationSucceeded = false;
+                                _logger.LogError(restoreException, "Failed to restore stock for product {ProductId} after order failure.", productId);
+                            }
+                        }
                     }
                 }
 
-                if (!string.IsNullOrWhiteSpace(idempotencyKey))
-                {
-                    await _idempotencyStore.SetAsync(
-                        idempotencyKey,
-                        new IdempotencyRecord(idempotencyKey, IdempotencyStatus.Failed, 500, ex.Message, DateTime.UtcNow),
-                        TimeSpan.FromHours(1),
-                        cancellationToken);
-                }
-
+                _logger.LogError(ex, "Order creation failed for customer {CustomerId}", request.CustomerId);
                 throw;
             }
+        }
+        catch (Exception ex)
+        {
+            // Do not replace an uncertain/committed transaction state with Failed.
+            // A retry must remain blocked until the order can be reconciled.
+            if (idempotencyStorageKey != null && ownsIdempotencyProcessingRecord &&
+                !commitMayHaveSucceeded && rollbackOrCompensationSucceeded)
+            {
+                try
+                {
+                    await _idempotencyStore.SetAsync(
+                        idempotencyStorageKey,
+                        new IdempotencyRecord(idempotencyStorageKey, IdempotencyStatus.Failed, 500, ex.Message, DateTime.UtcNow, requestFingerprint),
+                        TimeSpan.FromHours(1),
+                        CancellationToken.None);
+                }
+                catch (Exception storeException)
+                {
+                    _logger.LogError(storeException, "Could not persist failed idempotency state for scope {IdempotencyKeyScope}.", idempotencyStorageKey);
+                }
+            }
+
+            throw;
         }
         finally
         {
@@ -207,6 +271,29 @@ public class OrderService : IOrderService
                 await lockHandle.DisposeAsync();
             }
         }
+    }
+
+    private static string CreateScopedIdempotencyKey(Guid customerId, string idempotencyKey)
+    {
+        var scopedValue = $"{customerId:N}:{idempotencyKey}";
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(scopedValue)));
+    }
+
+    private static string CreateRequestFingerprint(CreateOrderRequestDto request)
+    {
+        var canonicalRequest = new
+        {
+            CustomerId = request.CustomerId,
+            ShippingAddress = request.ShippingAddress.Trim(),
+            Items = request.Items
+                .OrderBy(item => item.ProductId)
+                .ThenBy(item => item.Quantity)
+                .Select(item => new { item.ProductId, item.Quantity })
+                .ToArray()
+        };
+
+        var serializedRequest = JsonSerializer.Serialize(canonicalRequest);
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(serializedRequest)));
     }
 
     public async Task<OrderResponseDto> GetOrderByIdAsync(Guid id, CancellationToken cancellationToken = default)

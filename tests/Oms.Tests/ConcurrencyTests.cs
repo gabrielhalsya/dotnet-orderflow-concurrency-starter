@@ -95,4 +95,47 @@ public class ConcurrencyTests : IClassFixture<CustomWebApplicationFactory>
             Assert.True(product.StockQuantity >= 0, "Stock dropped below 0!");
         }
     }
+
+    [Fact]
+    public async Task FailedMultiItemOrder_RestoresEarlierInMemoryStockDeduction()
+    {
+        var firstProductId = Guid.Parse("00000000-0000-0000-0000-000000000001");
+        var secondProductId = Guid.Parse("00000000-0000-0000-0000-000000000002");
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<OmsDbContext>();
+            db.Products.Add(new Product(firstProductId, "First rollback item", "Should be restored", 10m, 10));
+            db.Products.Add(new Product(secondProductId, "Second rollback item", "Insufficient stock", 10m, 0));
+            await db.SaveChangesAsync();
+        }
+
+        var client = _factory.CreateAuthenticatedClient(Roles.Customer);
+        var request = new CreateOrderRequestDto(
+            CustomWebApplicationFactory.TestCustomerId,
+            "Rollback Test Address",
+            new List<CreateOrderItemDto>
+            {
+                new(firstProductId, 2),
+                new(secondProductId, 1)
+            });
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, "api/orders")
+        {
+            Content = JsonContent.Create(request)
+        };
+        httpRequest.Headers.Add("Idempotency-Key", $"rollback-{Guid.NewGuid():N}");
+
+        var response = await client.SendAsync(httpRequest);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+
+        using var verificationScope = _factory.Services.CreateScope();
+        var verificationDb = verificationScope.ServiceProvider.GetRequiredService<OmsDbContext>();
+        var firstProduct = await verificationDb.Products.FindAsync(firstProductId);
+        var secondProduct = await verificationDb.Products.FindAsync(secondProductId);
+
+        Assert.NotNull(firstProduct);
+        Assert.NotNull(secondProduct);
+        Assert.Equal(10, firstProduct.StockQuantity);
+        Assert.Equal(0, secondProduct.StockQuantity);
+    }
 }

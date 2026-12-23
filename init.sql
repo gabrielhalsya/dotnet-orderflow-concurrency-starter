@@ -46,19 +46,6 @@ CREATE INDEX IF NOT EXISTS "IX_Orders_CreatedAtUtc" ON "Orders"("CreatedAtUtc");
 CREATE INDEX IF NOT EXISTS "IX_OrderItems_OrderId" ON "OrderItems"("OrderId");
 
 -- =========================================================================
--- Pre-seeded Users (BCrypt hashes for Admin123! and Customer123!)
--- =========================================================================
-INSERT INTO "Users" ("Id", "Email", "PasswordHash", "FullName", "Role", "CreatedAtUtc")
-VALUES 
-('11111111-1111-1111-1111-111111111111', 'admin@oms.com', '$2a$11$wKqKkV4nL7l0M7Y/eT8sPuvxXv3yYfW9fD9d6pZ5e6Y4oYy6F5p8q', 'System Administrator', 'Admin', NOW())
-ON CONFLICT ("Email") DO NOTHING;
-
-INSERT INTO "Users" ("Id", "Email", "PasswordHash", "FullName", "Role", "CreatedAtUtc")
-VALUES 
-('22222222-2222-2222-2222-222222222222', 'customer@oms.com', '$2a$11$wKqKkV4nL7l0M7Y/eT8sPuvxXv3yYfW9fD9d6pZ5e6Y4oYy6F5p8q', 'Jane Doe (Customer)', 'Customer', NOW())
-ON CONFLICT ("Email") DO NOTHING;
-
--- =========================================================================
 -- Pre-seeded Products (5-10 Items with varying stock levels)
 -- =========================================================================
 INSERT INTO "Products" ("Id", "Name", "Description", "Price", "StockQuantity", "CreatedAtUtc")

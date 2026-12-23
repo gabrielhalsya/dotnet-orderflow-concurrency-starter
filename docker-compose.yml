@@ -1,56 +1,57 @@
-version: '3.8'
-
 services:
   postgres:
     image: postgres:16-alpine
-    container_name: oms-postgres
-    restart: always
+    restart: unless-stopped
     environment:
-      POSTGRES_DB: oms_db
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: ${POSTGRES_DB:-oms_db}
+      POSTGRES_USER: ${POSTGRES_USER:-oms_app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d oms_db"]
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 10
 
   redis:
     image: redis:7-alpine
-    container_name: oms-redis
-    restart: always
+    restart: unless-stopped
+    command:
+      - sh
+      - -c
+      - exec redis-server --appendonly yes --requirepass "$$REDIS_PASSWORD"
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=$$REDIS_PASSWORD redis-cli ping | grep -q PONG"]
       interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 10
 
   oms.api:
     build:
       context: .
       dockerfile: src/Oms.Api/Dockerfile
-    container_name: oms-api
-    restart: always
+    restart: unless-stopped
     ports:
-      - "5000:5000"
+      - "127.0.0.1:5000:5000"
     environment:
-      - ASPNETCORE_ENVIRONMENT=Development
-      - ASPNETCORE_URLS=http://+:5000
-      - ConnectionStrings__Postgres=Host=postgres;Port=5432;Database=oms_db;Username=postgres;Password=postgres;
-      - ConnectionStrings__Redis=redis:6379
-      - JwtSettings__SecretKey=UltraSecureKeyForOmsEnterpriseOrderManagementSystem2026!
-      - JwtSettings__Issuer=OmsApi
-      - JwtSettings__Audience=OmsClients
-      - JwtSettings__ExpiryMinutes=480
+      ASPNETCORE_ENVIRONMENT: Development
+      ASPNETCORE_URLS: http://+:5000
+      ConnectionStrings__Postgres: Host=postgres;Port=5432;Database=${POSTGRES_DB:-oms_db};Username=${POSTGRES_USER:-oms_app};Password=${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      ConnectionStrings__Redis: redis:6379,password=${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
+      JwtSettings__SecretKey: ${JWT_SECRET:?Set JWT_SECRET in .env}
+      JwtSettings__Issuer: OmsApi
+      JwtSettings__Audience: OmsClients
+      JwtSettings__ExpiryMinutes: 60
     depends_on:
       postgres:
         condition: service_healthy
@@ -61,14 +62,13 @@ services:
     build:
       context: .
       dockerfile: src/Oms.UI.Web/Dockerfile
-    container_name: oms-ui-web
-    restart: always
+    restart: unless-stopped
     ports:
-      - "5001:5001"
+      - "127.0.0.1:5001:5001"
     environment:
-      - ASPNETCORE_ENVIRONMENT=Development
-      - ASPNETCORE_URLS=http://+:5001
-      - ApiBaseUrl=http://oms.api:5000/
+      ASPNETCORE_ENVIRONMENT: Development
+      ASPNETCORE_URLS: http://+:5001
+      ApiBaseUrl: http://oms.api:5000/
     depends_on:
       - oms.api
 

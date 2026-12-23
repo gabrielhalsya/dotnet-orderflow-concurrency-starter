@@ -2,6 +2,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Hosting;
 using Oms.Application.Interfaces;
 using Oms.Domain.Repositories;
 using Oms.Infrastructure.Auth;
@@ -17,12 +18,19 @@ public static class DependencyInjection
 {
     public static IServiceCollection AddInfrastructure(
         this IServiceCollection services,
-        IConfiguration configuration)
+        IConfiguration configuration,
+        IHostEnvironment environment)
     {
         var dbProvider = configuration["DatabaseProvider"] ?? "Postgres";
+        var isLocalEnvironment = environment.IsDevelopment() || environment.IsEnvironment("Testing");
 
         if (dbProvider.Equals("InMemory", StringComparison.OrdinalIgnoreCase))
         {
+            if (!isLocalEnvironment)
+            {
+                throw new InvalidOperationException("The InMemory database provider is permitted only in Development and Testing.");
+            }
+
             var inMemoryDbName = configuration["InMemoryDbName"] ?? "OmsInMemoryDb";
             services.AddDbContext<OmsDbContext>(options =>
             {
@@ -33,8 +41,13 @@ public static class DependencyInjection
         {
             // PostgreSQL database configuration
             var postgresConnection = configuration.GetConnectionString("Postgres")
-                ?? configuration.GetConnectionString("DefaultConnection")
-                ?? "Host=localhost;Port=5432;Database=oms_db;Username=postgres;Password=postgres;";
+                ?? configuration.GetConnectionString("DefaultConnection");
+
+            if (string.IsNullOrWhiteSpace(postgresConnection))
+            {
+                throw new InvalidOperationException(
+                    "PostgreSQL is selected but no connection string is configured. Set ConnectionStrings:Postgres via environment variables or user secrets.");
+            }
 
             services.AddDbContext<OmsDbContext>(options =>
             {
@@ -65,35 +78,45 @@ public static class DependencyInjection
 
         // Redis & Distributed Locking
         var redisConnection = configuration.GetConnectionString("Redis")
-            ?? configuration["Redis:Configuration"]
-            ?? "localhost:6379";
+            ?? configuration["Redis:Configuration"];
 
-        IConnectionMultiplexer? multiplexer = null;
-        try
+        if (string.IsNullOrWhiteSpace(redisConnection))
         {
-            var configOptions = ConfigurationOptions.Parse(redisConnection);
-            configOptions.AbortOnConnectFail = false;
-            configOptions.ConnectTimeout = 3000;
-            multiplexer = ConnectionMultiplexer.Connect(configOptions);
-            services.AddSingleton(multiplexer);
-        }
-        catch (Exception)
-        {
-            // Multiplexer can remain null, graceful in-memory lock fallback will be used
-        }
-
-        // Distributed Cache (Redis if available, otherwise Memory)
-        try
-        {
-            services.AddStackExchangeRedisCache(options =>
+            if (!isLocalEnvironment)
             {
-                options.Configuration = redisConnection;
-                options.InstanceName = "Oms_";
-            });
-        }
-        catch
-        {
+                throw new InvalidOperationException(
+                    "Redis is required outside Development/Testing for shared idempotency and distributed locking. Set ConnectionStrings:Redis.");
+            }
+
             services.AddDistributedMemoryCache();
+        }
+        else
+        {
+            try
+            {
+                var configOptions = ConfigurationOptions.Parse(redisConnection);
+                configOptions.AbortOnConnectFail = !isLocalEnvironment;
+                configOptions.ConnectTimeout = 5000;
+                var multiplexer = ConnectionMultiplexer.Connect(configOptions);
+
+                if (!isLocalEnvironment && !multiplexer.IsConnected)
+                {
+                    multiplexer.Dispose();
+                    throw new InvalidOperationException("Redis is not reachable. A working Redis connection is required outside Development/Testing.");
+                }
+
+                services.AddSingleton<IConnectionMultiplexer>(multiplexer);
+                services.AddStackExchangeRedisCache(options =>
+                {
+                    options.Configuration = redisConnection;
+                    options.InstanceName = "Oms_";
+                });
+            }
+            catch when (isLocalEnvironment)
+            {
+                // In-process fallbacks are acceptable only for local development and automated tests.
+                services.AddDistributedMemoryCache();
+            }
         }
 
         services.AddSingleton<IDistributedLockService, RedLockDistributedLockService>();

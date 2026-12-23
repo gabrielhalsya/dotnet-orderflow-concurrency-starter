@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Hosting;
 using Oms.Application.Interfaces;
 using RedLockNet.SERedis;
 using RedLockNet.SERedis.Configuration;
@@ -11,13 +12,16 @@ public class RedLockDistributedLockService : IDistributedLockService
 {
     private readonly RedLockFactory? _redLockFactory;
     private readonly ILogger<RedLockDistributedLockService> _logger;
+    private readonly bool _allowLocalFallback;
     private static readonly ConcurrentDictionary<string, SemaphoreSlim> LocalSemaphores = new();
 
     public RedLockDistributedLockService(
-        IConnectionMultiplexer? redisMultiplexer,
-        ILogger<RedLockDistributedLockService> logger)
+        ILogger<RedLockDistributedLockService> logger,
+        IHostEnvironment environment,
+        IConnectionMultiplexer? redisMultiplexer = null)
     {
         _logger = logger;
+        _allowLocalFallback = environment.IsDevelopment() || environment.IsEnvironment("Testing");
 
         if (redisMultiplexer != null && redisMultiplexer.IsConnected)
         {
@@ -27,9 +31,13 @@ public class RedLockDistributedLockService : IDistributedLockService
             _logger.LogInformation("RedLockFactory initialized successfully with Redis endpoints: {Endpoints}",
                 string.Join(", ", endPoints.Select(e => e.ToString())));
         }
+        else if (_allowLocalFallback)
+        {
+            _logger.LogWarning("Redis connection not active. Distributed lock service using in-process semaphore fallback (Development/Testing only).");
+        }
         else
         {
-            _logger.LogWarning("Redis connection not active. Distributed lock service using in-process semaphore fallback.");
+            throw new InvalidOperationException("A working Redis connection is required for distributed locking outside Development/Testing.");
         }
     }
 
@@ -58,13 +66,28 @@ public class RedLockDistributedLockService : IDistributedLockService
 
                 return null;
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "RedLock acquisition failed for resource {Resource}. Falling back to local lock.", resource);
+                if (!_allowLocalFallback)
+                {
+                    _logger.LogError(ex, "RedLock acquisition failed for resource {Resource}; refusing a non-distributed fallback.", resource);
+                    throw;
+                }
+
+                _logger.LogWarning(ex, "RedLock acquisition failed for resource {Resource}. Falling back to local lock in Development/Testing.", resource);
             }
         }
 
-        // Local semaphore fallback for environments without Redis
+        if (!_allowLocalFallback)
+        {
+            throw new InvalidOperationException("Distributed locking is unavailable. No in-process fallback is permitted outside Development/Testing.");
+        }
+
+        // Local semaphore fallback is restricted to Development/Testing.
         var sem = LocalSemaphores.GetOrAdd(resource, _ => new SemaphoreSlim(1, 1));
         var acquired = await sem.WaitAsync(waitTime, cancellationToken);
         if (!acquired)

@@ -43,7 +43,7 @@ public class AuthService : IAuthService
             email,
             passwordHash,
             request.FullName,
-            request.Role);
+            Roles.Customer);
 
         await _userRepository.AddAsync(user, cancellationToken);
         await _unitOfWork.SaveChangesAsync(cancellationToken);

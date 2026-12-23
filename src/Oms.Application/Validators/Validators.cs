@@ -1,8 +1,8 @@
+using System.Text;
 using FluentValidation;
 using Oms.Application.DTOs.Auth;
 using Oms.Application.DTOs.Orders;
 using Oms.Application.DTOs.Products;
-using Oms.Domain.Entities;
 using Oms.Domain.Enums;
 
 namespace Oms.Application.Validators;
@@ -83,7 +83,9 @@ public class LoginRequestValidator : AbstractValidator<LoginRequestDto>
             .EmailAddress().WithMessage("A valid email address is required.");
 
         RuleFor(x => x.Password)
-            .NotEmpty().WithMessage("Password is required.");
+            .NotEmpty().WithMessage("Password is required.")
+            .Must(password => !string.IsNullOrEmpty(password) && Encoding.UTF8.GetByteCount(password) <= 72)
+            .WithMessage("Password must not exceed 72 UTF-8 bytes (BCrypt input limit).");
     }
 }
 
@@ -97,15 +99,12 @@ public class RegisterRequestValidator : AbstractValidator<RegisterRequestDto>
 
         RuleFor(x => x.Password)
             .NotEmpty().WithMessage("Password is required.")
-            .MinimumLength(6).WithMessage("Password must be at least 6 characters.");
+            .MinimumLength(12).WithMessage("Password must be at least 12 characters.")
+            .Must(password => !string.IsNullOrEmpty(password) && Encoding.UTF8.GetByteCount(password) <= 72)
+            .WithMessage("Password must not exceed 72 UTF-8 bytes (BCrypt input limit).");
 
         RuleFor(x => x.FullName)
             .NotEmpty().WithMessage("Full name is required.")
             .MaximumLength(100).WithMessage("Full name cannot exceed 100 characters.");
-
-        RuleFor(x => x.Role)
-            .NotEmpty().WithMessage("Role is required.")
-            .Must(r => r == Roles.Admin || r == Roles.Customer)
-            .WithMessage("Role must be either 'Admin' or 'Customer'.");
     }
 }

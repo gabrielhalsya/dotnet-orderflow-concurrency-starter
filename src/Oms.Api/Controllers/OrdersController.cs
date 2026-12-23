@@ -39,13 +39,15 @@ public class OrdersController : BaseApiController
         CancellationToken cancellationToken)
     {
         // Enforce Idempotency-Key header requirement
-        if (string.IsNullOrWhiteSpace(idempotencyKey))
+        if (string.IsNullOrWhiteSpace(idempotencyKey) ||
+            idempotencyKey.Length > 128 ||
+            idempotencyKey.Any(char.IsControl))
         {
             return BadRequest(new ProblemDetails
             {
                 Status = StatusCodes.Status400BadRequest,
                 Title = "Missing Idempotency-Key",
-                Detail = "The 'Idempotency-Key' HTTP header is mandatory for order creation to ensure idempotency.",
+                Detail = "Provide an Idempotency-Key header containing 1–128 non-control characters.",
                 Instance = HttpContext.Request.Path
             });
         }

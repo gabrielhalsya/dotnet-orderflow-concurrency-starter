@@ -1,15 +1,11 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
-using Oms.Application.Interfaces;
 using Oms.Domain.Entities;
 
 namespace Oms.Infrastructure.Persistence;
 
 public static class DbSeeder
 {
-    public static readonly Guid SeedAdminId = Guid.Parse("11111111-1111-1111-1111-111111111111");
-    public static readonly Guid SeedCustomerId = Guid.Parse("22222222-2222-2222-2222-222222222222");
-
     public static readonly Guid ProductLaptopId = Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
     public static readonly Guid ProductKeyboardId = Guid.Parse("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
     public static readonly Guid ProductMouseId = Guid.Parse("cccccccc-cccc-cccc-cccc-cccccccccccc");
@@ -21,39 +17,14 @@ public static class DbSeeder
 
     public static async Task SeedAsync(
         OmsDbContext context,
-        IPasswordHasher passwordHasher,
         ILogger logger)
     {
         try
         {
             if (context.Database.IsRelational())
             {
-                // Ensure schema is created if migrations have not been applied yet
+                // Bootstrap an empty database for this starter. Use reviewed, versioned migrations before evolving a long-lived database.
                 await context.Database.EnsureCreatedAsync();
-            }
-
-            // Seed Users
-            if (!await context.Users.AnyAsync())
-            {
-                logger.LogInformation("Seeding default Users...");
-
-                var admin = new User(
-                    SeedAdminId,
-                    "admin@oms.com",
-                    passwordHasher.HashPassword("Admin123!"),
-                    "System Administrator",
-                    Roles.Admin);
-
-                var customer = new User(
-                    SeedCustomerId,
-                    "customer@oms.com",
-                    passwordHasher.HashPassword("Customer123!"),
-                    "Jane Doe (Customer)",
-                    Roles.Customer);
-
-                await context.Users.AddRangeAsync(admin, customer);
-                await context.SaveChangesAsync();
-                logger.LogInformation("Default Users seeded successfully.");
             }
 
             // Seed Products

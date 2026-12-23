@@ -1,6 +1,6 @@
 namespace Oms.Application.DTOs.Auth;
 
-public record RegisterRequestDto(string Email, string Password, string FullName, string Role);
+public record RegisterRequestDto(string Email, string Password, string FullName);
 
 public record LoginRequestDto(string Email, string Password);
 

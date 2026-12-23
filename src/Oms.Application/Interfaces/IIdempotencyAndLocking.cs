@@ -27,7 +27,8 @@ public record IdempotencyRecord(
     IdempotencyStatus Status,
     int? StatusCode = null,
     string? ResponsePayload = null,
-    DateTime CreatedAtUtc = default);
+    DateTime CreatedAtUtc = default,
+    string? RequestFingerprint = null);
 
 public interface IIdempotencyStore
 {

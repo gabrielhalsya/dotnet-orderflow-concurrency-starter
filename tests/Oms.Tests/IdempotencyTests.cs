@@ -96,4 +96,91 @@ public class IdempotencyTests : IClassFixture<CustomWebApplicationFactory>
         var error = await response.Content.ReadAsStringAsync();
         Assert.Contains("Idempotency-Key", error);
     }
+    [Fact]
+    public async Task SameIdempotencyKey_IsScopedToEachCustomer()
+    {
+        var customerA = _factory.CreateAuthenticatedClient(Roles.Customer);
+        var customerBId = Guid.NewGuid();
+        var customerB = _factory.CreateAuthenticatedClient(Roles.Customer, customerBId);
+        var productId = Guid.NewGuid();
+        const string sharedKey = "same-client-key-across-customers";
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<OmsDbContext>();
+            db.Products.Add(new Product(productId, "Scoped Idempotency Item", "Test item", 25m, 10));
+            await db.SaveChangesAsync();
+        }
+
+        static HttpRequestMessage BuildRequest(Guid product, string key)
+        {
+            var dto = new CreateOrderRequestDto(
+                CustomWebApplicationFactory.TestCustomerId,
+                "Scoped Idempotency Road",
+                new List<CreateOrderItemDto> { new(product, 1) });
+            var request = new HttpRequestMessage(HttpMethod.Post, "api/orders")
+            {
+                Content = JsonContent.Create(dto)
+            };
+            request.Headers.Add("Idempotency-Key", key);
+            return request;
+        }
+
+        var firstResponse = await customerA.SendAsync(BuildRequest(productId, sharedKey));
+        var secondResponse = await customerB.SendAsync(BuildRequest(productId, sharedKey));
+        Assert.Equal(HttpStatusCode.Created, firstResponse.StatusCode);
+        Assert.Equal(HttpStatusCode.Created, secondResponse.StatusCode);
+
+        var firstOrder = await firstResponse.Content.ReadFromJsonAsync<OrderResponseDto>()
+            ?? throw new InvalidOperationException("First order response was empty.");
+        var secondOrder = await secondResponse.Content.ReadFromJsonAsync<OrderResponseDto>()
+            ?? throw new InvalidOperationException("Second order response was empty.");
+
+        Assert.NotEqual(firstOrder.Id, secondOrder.Id);
+        Assert.Equal(CustomWebApplicationFactory.TestCustomerId, firstOrder.CustomerId);
+        Assert.Equal(customerBId, secondOrder.CustomerId);
+    }
+
+    [Fact]
+    public async Task ReusingIdempotencyKeyWithDifferentPayload_ReturnsConflict()
+    {
+        var client = _factory.CreateAuthenticatedClient(Roles.Customer);
+        var productId = Guid.NewGuid();
+        const string key = "same-customer-key-different-payload";
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<OmsDbContext>();
+            db.Products.Add(new Product(productId, "Payload Fingerprint Item", "Test item", 25m, 10));
+            await db.SaveChangesAsync();
+        }
+
+        static HttpRequestMessage BuildRequest(Guid product, string key, int quantity)
+        {
+            var dto = new CreateOrderRequestDto(
+                CustomWebApplicationFactory.TestCustomerId,
+                "Payload Fingerprint Road",
+                new List<CreateOrderItemDto> { new(product, quantity) });
+            var request = new HttpRequestMessage(HttpMethod.Post, "api/orders")
+            {
+                Content = JsonContent.Create(dto)
+            };
+            request.Headers.Add("Idempotency-Key", key);
+            return request;
+        }
+
+        var firstResponse = await client.SendAsync(BuildRequest(productId, key, 1));
+        Assert.Equal(HttpStatusCode.Created, firstResponse.StatusCode);
+        var firstOrder = await firstResponse.Content.ReadFromJsonAsync<OrderResponseDto>()
+            ?? throw new InvalidOperationException("First order response was empty.");
+        var replayWithDifferentPayload = await client.SendAsync(BuildRequest(productId, key, 2));
+        var replayOriginalPayload = await client.SendAsync(BuildRequest(productId, key, 1));
+        var replayedOrder = await replayOriginalPayload.Content.ReadFromJsonAsync<OrderResponseDto>()
+            ?? throw new InvalidOperationException("Cached order response was empty.");
+
+        Assert.Equal(HttpStatusCode.Conflict, replayWithDifferentPayload.StatusCode);
+        Assert.True(replayOriginalPayload.StatusCode is HttpStatusCode.Created or HttpStatusCode.OK);
+        Assert.Equal(firstOrder.Id, replayedOrder.Id);
+    }
+
 }
