@@ -1,285 +1,637 @@
-# Order Management System (OMS) — .NET 10 Reference Project
+# OrderFlow
 
-A portfolio/reference implementation of an **Order Management System (OMS)** built with **.NET 10, C#, ASP.NET Core REST API, Blazor Interactive Server, Tailwind CSS, PostgreSQL, and Redis**. It demonstrates inventory concurrency, idempotency, order-state integrity, and layered architecture; it is not a security certification or a turnkey production deployment.
+### A Concurrency-Aware Order Management System Built with .NET 10
 
-The reference implementation demonstrates controls intended to mitigate **inventory race conditions, duplicate submissions, and invalid order-state transitions** under concurrent write loads.
+A practical starter project exploring real-world backend engineering: inventory consistency, distributed locking, idempotency, transactional integrity, authentication, and clean architecture.
+
+A portfolio/reference implementation of an **Order Management System (OMS)** built with **.NET 10, C#, ASP.NET Core REST API, Blazor Interactive Server, Tailwind CSS, PostgreSQL, and Redis**.
+
+It demonstrates inventory concurrency, idempotency, order-state integrity, and layered architecture. It is an educational reference implementation, not a security certification or a turnkey production deployment.
 
 ---
 
-## 1. Architectural Decision Record (ADR)
+## Table of Contents
+
+- [1. Architectural Decision Records](#1-architectural-decision-records)
+- [2. High-Concurrency and Idempotency Strategies](#2-high-concurrency-and-idempotency-strategies)
+- [3. Race Condition Identification and Mitigation](#3-race-condition-identification-and-mitigation)
+- [4. Order State Machine](#4-order-state-machine)
+- [5. Authentication and Administrator Provisioning](#5-authentication-and-administrator-provisioning)
+- [6. Installation and Setup](#6-installation-and-setup)
+- [7. Security Configuration](#7-security-configuration)
+- [8. REST API Reference](#8-rest-api-reference)
+- [9. Frontend Pages and Workflows](#9-frontend-pages-and-workflows)
+
+---
+
+## 1. Architectural Decision Records
 
 ### ADR 1: Database Engine — PostgreSQL
-* **Decision**: Adopt PostgreSQL 16 as the primary relational database with `Npgsql.EntityFrameworkCore.PostgreSQL`.
-* **Justification**:
-  1. **Row-Level Locking**: Native support for `SELECT ... FOR UPDATE` row-level pessimistic locks.
-  2. **Storage-Level Atomic Operations**: High-throughput atomic conditional SQL updates (`UPDATE ... WHERE "StockQuantity" >= @qty`) executed with ACID guarantees.
-  3. **Optimistic Concurrency via `xmin`**: PostgreSQL automatically tracks transaction IDs per row in the hidden `xmin` system column. EF Core maps this column via `.IsRowVersion()`, providing zero-overhead optimistic concurrency control without manual timestamp/version increment triggers.
 
-### ADR 2: Distributed Cache & Locking — Redis & RedLock
-* **Decision**: Deploy Redis 7 paired with `StackExchange.Redis` and `RedLock.net`.
-* **Justification**:
-  1. **Fast Idempotency Store**: Redis serves as a key-value store caching request state (`Processing`, `Completed`, `Failed`) and serialized successful order responses with explicit TTLs (24 hours for processing/completed records; one hour for known pre-commit failures).
-  2. **Distributed Coordination (RedLock.net)**: Provides a time-bounded, cross-instance coordination lease for requests using the same idempotency key. It is an additional guard, not the source of transactional correctness; database transactions and atomic stock updates remain responsible for inventory invariants.
+**Decision:** PostgreSQL 16 as the primary relational database using `Npgsql.EntityFrameworkCore.PostgreSQL`.
+
+**Rationale:**
+
+1. **Row-Level Locking:** Native support for `SELECT ... FOR UPDATE` row-level pessimistic locks.
+2. **Atomic Operations:** Conditional SQL updates such as `UPDATE ... WHERE "StockQuantity" >= @qty` execute with ACID guarantees.
+3. **Optimistic Concurrency:** PostgreSQL's system column `xmin` provides a transaction-version token. EF Core maps it through `.IsRowVersion()` for optimistic concurrency control.
+
+### ADR 2: Distributed Cache and Locking — Redis
+
+**Decision:** Redis 7 with `StackExchange.Redis` and `RedLock.net`.
+
+**Rationale:**
+
+1. **Idempotency Store:** Redis stores request states (`Processing`, `Completed`, `Failed`) and serialized successful order responses with explicit expiration times.
+2. **Distributed Coordination:** RedLock.net provides time-bounded cross-instance coordination for requests using the same idempotency key.
+3. **TTL Management:** Processing and completed records use a 24-hour TTL; known pre-commit failures use a one-hour TTL.
+
+Distributed locks are coordination aids, not substitutes for database transactions or atomic inventory operations.
 
 ### ADR 3: Solution Architecture — Clean Architecture
-* **Decision**: Decompose the system into four concentric Clean Architecture layers:
-  * `Oms.Domain`: Enterprise entities (`Order`, `Product`, `User`), domain exceptions, state machine transition rules, repository interfaces. Zero external infrastructure dependencies.
-  * `Oms.Application`: Use cases, CQRS services, DTOs, FluentValidation validators, idempotency & lock abstractions.
-  * `Oms.Infrastructure`: EF Core `OmsDbContext`, PostgreSQL repositories, RedLock distributed locking, Redis caching, BCrypt hashing, JWT token generation.
-  * `Oms.Api`: REST controllers, Serilog structured logging, `X-Correlation-ID` middleware, RFC 7807 global exception handling, development-only Swagger OpenAPI with JWT Bearer auth.
 
-### ADR 4: Frontend Framework — Blazor Web App & Tailwind CSS RCL
-* **Decision**: Blazor Interactive Server consuming a standalone **Razor Class Library (RCL)** `Oms.UI.Components` styled exclusively with **Tailwind CSS** (zero Bootstrap).
-* **Justification**:
-  * Clean component reuse: `DataTable<T>`, `ModalDialog`, `StatusChip`, `StockIndicator`, `ActionButton`, `AlertBadge`.
-  * Type-safe C# data binding across the entire stack.
-  * The UI uses cascading authentication state and role-aware rendering; authorization is independently enforced by API controller policies.
+**Decision:** Four concentric architectural layers.
+
+| Project | Responsibility |
+|---|---|
+| `Oms.Domain` | Entities, domain exceptions, order state machine, repository interfaces |
+| `Oms.Application` | Use cases, CQRS services, DTOs, FluentValidation, idempotency and locking abstractions |
+| `Oms.Infrastructure` | EF Core, PostgreSQL, Redis, distributed locking, BCrypt, JWT generation |
+| `Oms.Api` | REST controllers, authentication, authorization, Serilog, correlation IDs, exception handling |
+
+**Architectural principles:**
+
+- Dependency inversion.
+- Separation of concerns.
+- Domain-driven business rules.
+- Explicit application boundaries.
+- Infrastructure-independent domain logic.
+
+### ADR 4: Frontend — Blazor Interactive Server
+
+**Decision:** Blazor Interactive Server with a reusable Razor Class Library (`Oms.UI.Components`) styled using Tailwind CSS.
+
+**Reusable components:**
+
+- `DataTable<T>`
+- `ModalDialog`
+- `StatusChip`
+- `StockIndicator`
+- `ActionButton`
+- `AlertBadge`
+
+The frontend uses typed C# data binding and cascading authentication state. Authorization is independently enforced by API controller policies.
 
 ---
 
-## 2. High-Concurrency & Idempotency Strategies
+## 2. High-Concurrency and Idempotency Strategies
 
+OrderFlow demonstrates three important backend engineering problems:
+
+1. Concurrent inventory deduction.
+2. Concurrent order status updates.
+3. Duplicate order submissions.
+
+### Idempotent Order Processing Flow
+
+```text
+             Incoming Client Request
+                       |
+                 Correlation ID
+                       |
+              Idempotency-Key?
+                       |
+              Acquire Redis Lock
+                       |
+              Lock Acquired?
+                 /         \
+               No           Yes
+               |             |
+         409 Conflict    Check Redis Store
+                             |
+                      Already Completed?
+                         /       \
+                       Yes        No
+                        |          |
+                   Cached 201   Begin DB Transaction
+                                   |
+                             Atomic Stock Deduction
+                                   |
+                             Save Order & Commit
+                                   |
+                             Save Result to Redis
+                                   |
+                              Release Lock
+                                   |
+                               201 Created
 ```
-                            [ Incoming Client Request ]
-                                         │
-                                [ Correlation ID ]
-                                         │
-                          ┌──────────────┴──────────────┐
-                          │  Idempotency-Key Present?   │
-                          └──────────────┬──────────────┘
-                                         │ Yes
-                      [ Try Acquire Redis Distributed Lock ]
-                                         │
-                 ┌───────────────────────┴───────────────────────┐
-                 │ Lock Acquired?                                │
-                 ├───────────────────────────────┬───────────────┤
-                 │ No (Concurrent In-Flight)     │ Yes
-                 ▼                               ▼
-     [ 409 Conflict: Processing ]    [ Check Redis Idempotency Store ]
-                                                 │
-                                 ┌───────────────┴───────────────┐
-                                 │ Already Completed?            │
-                                 ├───────────────┬───────────────┤
-                                 │ Yes           │ No
-                                 ▼               ▼
-                       [ Return Cached 201 ] [ Begin DB Transaction ]
-                                                         │
-                                             [ Atomic Stock Deduction ]
-                                                         │
-                                             [ Save Order & Commit ]
-                                                         │
-                                             [ Save Result to Redis ]
-                                                         │
-                                             [ Release RedLock ]
-                                                         │
-                                                [ Return 201 Created ]
+
+### Scenario A: Concurrent Stock Deduction
+
+**Problem:**
+
+20 customers attempt to purchase 10 units simultaneously when inventory contains only 15 units.
+
+**Solution:**
+
+Use an atomic conditional SQL update:
+
+```sql
+UPDATE "Products"
+SET
+    "StockQuantity" = "StockQuantity" - @qty,
+    "UpdatedAtUtc" = @now
+WHERE
+    "Id" = @id
+    AND "StockQuantity" >= @qty;
 ```
 
-### Scenario A: Concurrent Stock Deduction (Never Drops Below 0)
-* **Problem**: 20 customers attempt to buy 10 units simultaneously from an inventory of only 15 units.
-* **Mechanism**:
-  1. We execute an atomic SQL conditional decrement directly against PostgreSQL:
-     ```sql
-     UPDATE "Products"
-     SET "StockQuantity" = "StockQuantity" - @qty, "UpdatedAtUtc" = @now
-     WHERE "Id" = @id AND "StockQuantity" >= @qty;
-     ```
-  2. If the update statement returns `0 rows affected`, the stock is insufficient or the product was not found.
-  3. Product IDs are always sorted beforehand to prevent database deadlocks across multi-item orders.
-  4. All relational stock decrements and order writes run in one database transaction. A failed order rolls the transaction back, which also rolls back earlier decrements. The non-relational in-memory test provider has no transaction support, so tests use explicit stock compensation.
-* **Invariant**: The conditional SQL update prevents a decrement when available stock is below the requested quantity. Database transaction boundaries keep the stock changes consistent with the order write.
+**Implementation rules:**
 
-### Scenario B: Concurrent Order Status Update (Optimistic Concurrency)
-* **Problem**: Two administrators view an order in `Pending` status. Admin A clicks "Confirm" at the same instant Admin B clicks "Cancel".
-* **Mechanism**:
-  1. EF Core entity maps PostgreSQL's native `xmin` system column to `uint Version` using `.IsRowVersion()`.
-  2. The first transaction succeeds and changes the row's `xmin` transaction ID in PostgreSQL.
-  3. The second transaction attempts to commit with the stale `xmin` token, triggering `DbUpdateConcurrencyException`.
-  4. The API middleware catches the concurrency failure and returns an **RFC 7807 409 Conflict**, preventing contradictory status updates.
+1. Affected rows equal to zero means insufficient stock or a missing product.
+2. Product IDs are sorted before processing multi-item orders to reduce database deadlock risk.
+3. Stock deductions and order writes execute inside one relational database transaction.
+4. Failed relational transactions roll back their stock changes.
+5. The non-relational in-memory test provider requires explicit stock compensation because it does not support relational transactions.
 
-### Scenario C: Idempotent Order Creation Under Race Conditions
-* **Problem**: A network lag causes a client or payment gateway to send duplicate POST requests with the identical `Idempotency-Key` at the exact same millisecond.
-* **Mechanism**:
-  1. The API hashes a customer-scoped idempotency key, acquires a time-bounded RedLock.net lease, and checks the stored request state.
-  2. A concurrent request that cannot acquire the lock, or that finds the same key already in `Processing`, receives **409 Conflict** (`IDEMPOTENCY_CONFLICT`).
-  3. The key is hashed and scoped to the authenticated customer, so equal keys from different customers cannot collide or return another customer's order.
-  4. A canonical request fingerprint is stored with the result; reusing a key with a different payload returns 409 Conflict.
-  5. Once the first request completes, its serialized response is stored in Redis with a 24-hour TTL. Same-customer replays with the same payload return the cached order without deducting inventory again.
-  6. If the database commit may have succeeded but the completion record cannot be saved, the record remains `Processing`. This intentionally blocks retries rather than risk a duplicate order; the order and Redis record must be reconciled by an operator.
+**Expected invariant:** Inventory must never become negative, and an unsuccessful relational order must not leave partial stock deductions.
 
----
+### Scenario B: Concurrent Order Status Updates
 
-## 3. Identification & Mitigation of Additional Race Conditions
+**Problem:**
 
-### Race Condition 1: Concurrent "Cancel" vs. "Ship" (State Transition Collision)
-* **Vulnerability**: An order is in `Confirmed` status. The customer triggers `POST /api/orders/{id}/cancel` while an admin simultaneously triggers `PATCH /api/orders/{id}/status` to `Shipped`. If both requests read `Confirmed` and commit simultaneously without concurrency tokens, the warehouse ships the goods while the customer's payment and stock are refunded!
-* **Mitigation**:
-  1. The order state machine enforces that `Shipped` orders cannot be cancelled (`CanTransitionTo(Cancelled)` returns `false`).
-  2. When both operations execute concurrently, both update the `Order` entity within their respective database transactions.
-  3. Because both orders carry the same optimistic concurrency token (`xmin`), only one transaction commits. The losing transaction throws `DbUpdateConcurrencyException`, triggering an immediate rollback of the inventory refund or status change.
+Two administrators open the same Pending order. One attempts to Confirm while the other attempts to Cancel.
 
-### Race Condition 2: Double Inventory Refund during Duplicate Cancellation Attempts
-* **Vulnerability**: A user rapidly double-clicks the "Cancel Order" button or network retries re-issue cancellation. In an unhardened system, both requests read `Pending`, execute `product.RestoreStock(quantity)`, and increase product stock twice.
-* **Mitigation**:
-  1. In `Order.Cancel()`, the state transition strictly checks `Status != OrderStatus.Pending && Status != OrderStatus.Confirmed`.
-  2. When the first request executes, it sets the status to `Cancelled` and saves the order.
-  3. The second cancellation attempt encounters `Status == OrderStatus.Cancelled`, causing `CanTransitionTo(Cancelled)` to evaluate to `false` and throwing `InvalidOrderStateTransitionException` (422 Unprocessable Entity) before any stock restoration can occur.
-  4. If both cancel requests arrive inside the same millisecond window, the database optimistic concurrency token (`xmin`) rejects the second transaction with a 409 Conflict, rolling back any inventory restoration.
+**Solution: PostgreSQL Optimistic Concurrency**
+
+1. EF Core maps PostgreSQL's `xmin` system column to the entity's `uint Version` using `.IsRowVersion()`.
+2. The first transaction successfully commits its update.
+3. PostgreSQL changes the row's transaction version.
+4. The second transaction attempts to update using a stale concurrency token.
+5. EF Core raises `DbUpdateConcurrencyException`.
+6. The API returns an RFC 7807 `409 Conflict`.
+
+**Expected invariant:** Conflicting updates cannot silently overwrite each other.
+
+### Scenario C: Idempotent Order Creation
+
+**Problem:**
+
+Network latency causes the client to submit the same order multiple times.
+
+**Solution: Redis + RedLock.net + Request Fingerprinting**
+
+1. The API requires an `Idempotency-Key` header.
+2. The key is hashed and scoped to the authenticated customer.
+3. A distributed lock coordinates concurrent requests using that key.
+4. Redis stores the request state and canonical request fingerprint.
+5. Requests with the same key and different payloads receive `409 Conflict`.
+6. Completed requests with the same key and payload return the cached successful response.
+7. Inventory is deducted only once.
+8. If the database commit may have succeeded but Redis completion persistence fails, the record remains in `Processing` for manual reconciliation.
+
+**Expected invariant:** A retry must not create another order or deduct inventory twice.
 
 ---
 
-## 4. State Machine Transition Table
+## 3. Race Condition Identification and Mitigation
 
-| Current Status | Allowed Target Statuses | Terminal? | Notes |
-| :--- | :--- | :---: | :--- |
-| **Pending** | `Confirmed`, `Cancelled` | No | Initial state upon creation. Stock is deducted immediately. |
-| **Confirmed** | `Shipped`, `Cancelled` | No | Stock restored if cancelled. |
-| **Shipped** | `Delivered` | No | Order is in transit. Cancellation is strictly prohibited. |
-| **Delivered** | *None* | **Yes** | Fulfillment complete. Status is immutable. |
-| **Cancelled** | *None* | **Yes** | Order revoked. Inventory restored. Status is immutable. |
+### Race Condition 1: Concurrent Cancel vs. Ship
+
+**Vulnerability:**
+
+An order is Confirmed. A customer tries to cancel while an administrator attempts to mark it Shipped.
+
+Without concurrency control, the system could ship an order while also restoring its inventory.
+
+**Mitigation:**
+
+1. The order state machine prohibits cancellation after shipment.
+2. Both operations update the same order inside database transactions.
+3. PostgreSQL optimistic concurrency detects stale writes.
+4. The losing transaction rolls back.
+5. The API returns a conflict rather than allowing contradictory state changes.
+
+### Race Condition 2: Duplicate Inventory Refund
+
+**Vulnerability:**
+
+A customer rapidly submits two cancellation requests.
+
+Without protection, both requests could restore the same inventory.
+
+**Mitigation:**
+
+1. `Order.Cancel()` validates the current order status.
+2. Only Pending and Confirmed orders can be cancelled.
+3. The first successful cancellation changes the status to Cancelled and restores inventory.
+4. A subsequent cancellation is rejected.
+5. Optimistic concurrency prevents concurrent updates from silently committing contradictory changes.
+
+**Expected invariant:** One order can restore its inventory only once.
 
 ---
 
-## 5. Authentication & Administrator Provisioning
+## 4. Order State Machine
 
-- Public registration always creates a **Customer** account. The API DTO does not accept a client-selected role; unexpected `role` fields are ignored.
-- Administrator privileges are assigned only by a trusted database operator after the account has been registered.
-- No default administrator/customer accounts or passwords are seeded. Removing seed code does not delete accounts already stored in an existing PostgreSQL volume; inspect and manage any data created by an earlier checkout before reusing that volume.
-- Registration requires a password of at least 12 characters and no more than 72 UTF-8 bytes (the BCrypt input limit). Login also rejects inputs longer than 72 UTF-8 bytes so passwords are not silently truncated by BCrypt.
+OrderFlow uses explicit state-transition rules.
 
-To promote an existing account, use a trusted database administration session:
+| Current status | Allowed transitions | Terminal |
+|---|---|---|
+| Pending | Confirmed, Cancelled | No |
+| Confirmed | Shipped, Cancelled | No |
+| Shipped | Delivered | No |
+| Delivered | None | Yes |
+| Cancelled | None | Yes |
+
+### State Transition Rules
+
+- Newly created orders begin in `Pending`.
+- Inventory is deducted during order creation.
+- Confirmed orders can be shipped or cancelled.
+- Cancelled orders restore inventory.
+- Shipped orders cannot be cancelled.
+- Delivered and Cancelled orders are terminal states.
+
+Invalid transitions are rejected with an appropriate API error response.
+
+---
+
+## 5. Authentication and Administrator Provisioning
+
+### Registration Security
+
+Public registration always creates a `Customer` account.
+
+The registration DTO does not accept a client-selected role. Unexpected role fields are ignored.
+
+Administrator privileges are assigned only through a trusted database administration session.
+
+### Password Requirements
+
+- Minimum password length: 12 characters.
+- Maximum password length: 72 UTF-8 bytes.
+- BCrypt password hashing.
+- No default administrator or customer accounts.
+- No hard-coded demo passwords.
+
+### Promote an Existing User to Administrator
+
+Run the following command using trusted database administration credentials:
 
 ```bash
-psql "$DATABASE_URL" -v email='operator@example.com' -f scripts/promote-user-to-admin.sql
+psql "$DATABASE_URL" \
+  -v email='operator@example.com' \
+  -f scripts/promote-user-to-admin.sql
 ```
 
-Review the affected-row count; exactly one existing Customer account should be updated. The user must sign out and sign in again to receive a JWT containing the updated role. Never expose database credentials or this operation through a public endpoint.
+Review the affected-row count. Exactly one existing customer account should be updated.
+
+The promoted user must sign out and sign in again to receive a JWT containing the updated role.
+
+**Never expose administrator promotion through a public API endpoint.**
 
 ---
 
-## 6. How to Run the Solution
+## 6. Installation and Setup
 
-### Option A: Using Docker Compose (Recommended)
-Orchestrates PostgreSQL, Redis, REST API, and Blazor Web App in containers.
+### Prerequisites
+
+- .NET 10 SDK
+- Docker and Docker Compose
+- PostgreSQL 16
+- Redis 7
+
+### Option A: Docker Compose (Recommended)
+
+Clone the repository:
 
 ```bash
-# Navigate to the solution folder
-cd OmsSolution
+git clone https://github.com/YOUR_USERNAME/dotnet-orderflow-concurrency-starter.git
 
-# Create local-only secrets (the populated .env file is git-ignored)
+cd dotnet-orderflow-concurrency-starter
+```
+
+Create the local environment file:
+
+```bash
 cp .env.example .env
-# Edit .env and set unique values. Generate each secret with: openssl rand -hex 32
+```
 
-# Build and start all services
+Edit `.env` and supply unique credentials.
+
+Generate secure random values:
+
+```bash
+openssl rand -hex 32
+```
+
+Start the application:
+
+```bash
 docker compose up --build
 ```
 
-#### Running Endpoints:
-* **Swagger / REST API**: [http://localhost:5000/swagger](http://localhost:5000/swagger)
-* **Blazor UI Web App**: [http://localhost:5001](http://localhost:5001)
-* **PostgreSQL Database**: `127.0.0.1:5432` (credentials from `.env`)
-* **Redis Cache**: `127.0.0.1:6379` (password from `.env`)
+### Available Endpoints
 
-The Compose ports are bound to host loopback only. Swagger is enabled only in the Development environment. The API fails startup outside Development/Testing if database initialization or product seeding fails. This starter currently uses EF Core `EnsureCreated` for schema bootstrap; introduce reviewed, versioned migrations before evolving a long-lived production database. Do not expose this development Compose configuration directly to the public internet.
+| Service | URL |
+|---|---|
+| Swagger / REST API | http://localhost:5000/swagger |
+| Blazor Web App | http://localhost:5001 |
+| PostgreSQL | 127.0.0.1:5432 |
+| Redis | 127.0.0.1:6379 |
 
----
+Database and Redis credentials must come from your local `.env` configuration.
 
-### Option B: Running Locally via .NET CLI
+The Compose ports are bound to host loopback only. Swagger is available only in Development.
 
-Ensure the .NET 10 SDK is installed. Configure secrets with .NET User Secrets; do not put credentials in tracked JSON files.
+**Database note:** This starter currently uses EF Core `EnsureCreated` for schema bootstrap. Introduce reviewed, versioned migrations before evolving a long-lived production database.
+
+Do not expose the development Compose configuration directly to the public internet.
+
+### Option B: Run Locally Using .NET CLI
+
+Configure credentials with .NET User Secrets.
 
 ```bash
-# Navigate to OmsSolution root
 cd OmsSolution
+```
 
-# 1. Initialize local User Secrets once (replace placeholders with your local values)
+Initialize User Secrets:
 
-dotnet user-secrets set "ConnectionStrings:Postgres" "Host=localhost;Port=5432;Database=oms_db;Username=oms_app;Password=<your-local-password>;" --project src/Oms.Api
-dotnet user-secrets set "ConnectionStrings:Redis" "localhost:6379,password=<your-local-redis-password>" --project src/Oms.Api
-dotnet user-secrets set "JwtSettings:SecretKey" "<output-of-openssl-rand-hex-32>" --project src/Oms.Api
+```bash
+dotnet user-secrets set \
+  "ConnectionStrings:Postgres" \
+  "Host=localhost;Port=5432;Database=oms_db;Username=oms_app;Password=<your-local-password>;" \
+  --project src/Oms.Api
+```
 
-# 2. Start only PostgreSQL and Redis from Compose (or provide equivalent services).
+```bash
+dotnet user-secrets set \
+  "ConnectionStrings:Redis" \
+  "localhost:6379,password=<your-local-redis-password>" \
+  --project src/Oms.Api
+```
+
+```bash
+dotnet user-secrets set \
+  "JwtSettings:SecretKey" \
+  "<output-of-openssl-rand-hex-32>" \
+  --project src/Oms.Api
+```
+
+Start PostgreSQL and Redis:
+
+```bash
 docker compose up -d postgres redis
+```
 
-# 3. Run the REST API (Terminal 1)
+Run the REST API:
+
+```bash
 dotnet run --project src/Oms.Api
+```
 
-# 4. Run the Blazor Web App (Terminal 2)
+Run the Blazor application in another terminal:
+
+```bash
 dotnet run --project src/Oms.UI.Web
 ```
 
----
+### Option C: Run Automated Tests
 
-### Option C: Running the Automated Test Suite
-
-The automated test suite covers the **15-request parallel concurrency scenario**, customer-scoped idempotency, payload fingerprint conflicts, state-machine transitions, cancellation, and the registration privilege-escalation regression.
+Execute:
 
 ```bash
-cd OmsSolution
 dotnet test tests/Oms.Tests --logger "console;verbosity=detailed"
 ```
 
-#### Test Suite Breakdown:
-1. `ScenarioA_ParallelOrders_ExactlyOneSucceeds_StockNeverNegative`:
-   * Simulates 15 parallel threads ordering 10 units each from initial stock = 15.
-   * Asserts exactly 1 succeeds (201 Created), remaining 14 fail (422 Insufficient Stock), and ending stock equals 5 (never negative).
-2. `ScenarioC_DualRequestsWithSameIdempotencyKey_ReturnsSameOrder_NoDoubleDeduction`:
-   * Dual requests with matching `Idempotency-Key` headers return identical Order ID with stock deducted only once.
-3. `CreateOrder_WithoutIdempotencyKey_Returns400BadRequest`:
-   * Enforces mandatory `Idempotency-Key` header requirement.
-4. `DomainStateMachine_ValidatesTransitionsStrictly`:
-   * Evaluates all legal and illegal permutations across order states.
-5. `Api_InvalidStatusTransition_Returns422UnprocessableEntity`:
-   * Asserts illegal jump (e.g., `Pending` directly to `Delivered`) produces RFC 7807 422 error with code `INVALID_STATE_TRANSITION`.
-6. `CancelOrder_RestoresInventoryStock_AndRejectsDoubleCancellation`:
-   * Verifies automatic stock restoration and rejection of double-cancellation attempts.
-7. `Registration_IgnoresClientSuppliedAdminRole_AndCreatesCustomer`:
-   * Sends a forged `role: Admin` field and verifies the new account remains a Customer and cannot create products.
-8. `SameIdempotencyKey_IsScopedToEachCustomer`:
-   * Reuses one client key for two customers and verifies they receive separate orders.
-9. `ReusingIdempotencyKeyWithDifferentPayload_ReturnsConflict`:
-   * Reuses one customer's key with a changed order payload, verifies a 409 conflict, then confirms the original completed request remains replayable.
-10. `FailedMultiItemOrder_RestoresEarlierInMemoryStockDeduction`:
-   * Forces a later line item to fail and verifies an earlier stock deduction is restored by the non-relational test-provider fallback.
+### Test Coverage
+
+The automated suite covers:
+
+1. Concurrent inventory deduction.
+2. Customer-scoped idempotency.
+3. Duplicate order requests.
+4. Different payloads using the same idempotency key.
+5. Mandatory idempotency headers.
+6. Order state-machine transitions.
+7. Order cancellation and inventory restoration.
+8. Registration privilege-escalation protection.
+9. Multi-item inventory rollback.
+
+Example concurrency scenario:
+
+```text
+Initial inventory: 15 units
+
+Concurrent requests: 15
+Requested per order: 10 units
+
+Expected successful orders: 1
+Expected rejected orders: 14
+Expected remaining stock: 5 units
+```
 
 ---
 
+## 7. Security Configuration
 
-### Security configuration notes
+The application uses explicit security defaults.
 
-- `JwtSettings:SecretKey` is mandatory and must contain at least 32 bytes of cryptographically random data. The API fails fast if it is missing or too short.
-- `ConnectionStrings:Postgres` is mandatory when PostgreSQL is selected. There is no hard-coded database password fallback.
-- PostgreSQL is the default database provider. The InMemory provider and in-process Redis fallbacks are permitted only in Development/Testing. Redis is required in every other environment for shared idempotency and locking; those environments fail closed if Redis is absent or unavailable.
-- CORS is disabled unless exact origins are listed under `Cors:AllowedOrigins`. In non-Development environments, configured CORS origins must use HTTPS.
-- Swagger is enabled only when `ASPNETCORE_ENVIRONMENT=Development`.
-- Public deployments must terminate TLS at a correctly configured HTTPS reverse proxy and must not expose the development Compose ports or development Swagger endpoint.
-- For a separate browser-hosted frontend that calls the API directly, configure only its exact origin (for example, `Cors__AllowedOrigins__0=http://localhost:5126` for the local UI launch profile or `http://localhost:5001` for the Compose UI). The Blazor server's server-to-server API calls do not require browser CORS.
-- Redis lock leases are time-bounded coordination aids, not a substitute for database transactions. If an order commit may have succeeded but its Redis completion record could not be persisted, its idempotency record is deliberately left in `Processing` for manual reconciliation rather than allowing a potentially duplicate retry.
+| Area | Security behavior |
+|---|---|
+| JWT | Mandatory secret with at least 32 bytes of cryptographically random data |
+| Database | No hard-coded PostgreSQL credentials |
+| Redis | Required outside Development and Testing |
+| CORS | Disabled unless exact allowed origins are configured |
+| Swagger | Development only |
+| Registration | Customer role assigned server-side |
+| Passwords | BCrypt hashing and input-length validation |
+| Administrator | Manual database provisioning |
+| Docker | Non-root container execution |
 
-## 7. REST API Endpoints Specification
+### Important Configuration Rules
+
+- Redis must remain available in production-like environments for shared locking and idempotency.
+- In-memory fallbacks are restricted to Development and Testing.
+- Production CORS origins must use HTTPS.
+- JWT validation is restricted to the configured HS256 algorithm.
+- TLS must terminate at a correctly configured HTTPS reverse proxy.
+- Development Compose ports must not be exposed directly to the public internet.
+- Redis distributed locks do not replace relational database transactions.
+
+For a separate browser-hosted frontend calling the REST API, configure only its exact origin.
+
+Example:
+
+```bash
+Cors__AllowedOrigins__0=http://localhost:5126
+```
+
+For the Compose UI:
+
+```bash
+Cors__AllowedOrigins__0=http://localhost:5001
+```
+
+The Blazor server's server-to-server API requests do not require browser CORS.
+
+---
+
+## 8. REST API Reference
 
 | Method | Endpoint | Authorization | Description |
-| :--- | :--- | :--- | :--- |
-| `POST` | `/api/auth/register` | Anonymous | Register a Customer account (role is assigned server-side) |
-| `POST` | `/api/auth/login` | Anonymous | Authenticate and obtain JWT Bearer Token |
-| `GET` | `/api/auth/me` | Bearer | Inspect current user token claims |
-| `GET` | `/api/products` | Anonymous | List product catalog with live stock counts |
-| `GET` | `/api/products/{id}` | Anonymous | Retrieve single product details |
-| `POST` | `/api/products` | Admin | Create a new product |
-| `PUT` | `/api/products/{id}/stock` | Admin | Adjust product inventory stock |
-| `POST` | `/api/orders` | Customer / Admin | Place order with `Idempotency-Key` header |
-| `GET` | `/api/orders/{id}` | Customer / Admin | Get order details (Customer isolated) |
-| `GET` | `/api/orders` | Customer / Admin | Paginated list with status & date filters |
-| `PATCH`| `/api/orders/{id}/status` | Admin | Advance order status strictly per state machine |
-| `POST` | `/api/orders/{id}/cancel` | Customer / Admin | Cancel order and automatically restore inventory |
+|---|---|---|---|
+| POST | `/api/auth/register` | Anonymous | Register a customer |
+| POST | `/api/auth/login` | Anonymous | Authenticate and obtain JWT |
+| GET | `/api/auth/me` | Bearer | Get current user claims |
+| GET | `/api/products` | Anonymous | List product catalog |
+| GET | `/api/products/{id}` | Anonymous | Get product details |
+| POST | `/api/products` | Admin | Create product |
+| PUT | `/api/products/{id}/stock` | Admin | Adjust inventory |
+| POST | `/api/orders` | Customer / Admin | Create idempotent order |
+| GET | `/api/orders/{id}` | Customer / Admin | Retrieve order details |
+| GET | `/api/orders` | Customer / Admin | Paginated order listing |
+| PATCH | `/api/orders/{id}/status` | Admin | Advance order status |
+| POST | `/api/orders/{id}/cancel` | Customer / Admin | Cancel order and restore stock |
+
+### Order Creation Example
+
+```http
+POST /api/orders
+Authorization: Bearer YOUR_JWT_TOKEN
+Idempotency-Key: unique-request-key
+Content-Type: application/json
+```
+
+The idempotency key is mandatory.
+
+Reusing the same key with a different request payload returns `409 Conflict`.
 
 ---
 
-## 8. Frontend Pages & Workflows
+## 9. Frontend Pages and Workflows
 
-1. **Customer Storefront (`/`)**: Product catalog grid with live inventory badges, unit prices, and "Add to Cart" controls.
-2. **Checkout (`/cart`)**: Interactive cart review, automatic `Idempotency-Key` generation, shipping destination input, and atomic order placement.
-3. **My Orders (`/my-orders`)**: Historical and active order tracking with line items and customer self-cancellation.
-4. **Admin Orders Dashboard (`/admin/orders`)**: State machine transition buttons (Confirm, Ship, Deliver, Cancel) with visual concurrency tokens.
-5. **Admin Inventory (`/admin/inventory`)**: Product stock adjustment modal with real-time feedback.
-6. **Authentication (`/login`, `/register`)**: Customer self-registration and JWT sign-in. Administrator role provisioning is an operator-only database action.
+### Customer Storefront
+
+Route:
+
+```text
+/
+```
+
+Features:
+
+- Product catalog.
+- Live inventory indicators.
+- Unit prices.
+- Add-to-cart controls.
+
+### Checkout
+
+Route:
+
+```text
+/cart
+```
+
+Features:
+
+- Cart review.
+- Automatic idempotency-key generation.
+- Shipping destination input.
+- Order placement.
+
+### My Orders
+
+Route:
+
+```text
+/my-orders
+```
+
+Features:
+
+- Order history.
+- Active order tracking.
+- Line items.
+- Customer cancellation.
+
+### Admin Orders Dashboard
+
+Route:
+
+```text
+/admin/orders
+```
+
+Features:
+
+- Order status management.
+- Confirm, Ship, Deliver, and Cancel actions.
+- Visual concurrency feedback.
+
+### Admin Inventory
+
+Route:
+
+```text
+/admin/inventory
+```
+
+Features:
+
+- Product management.
+- Inventory adjustment.
+- Stock monitoring.
+- Administrative controls.
+
+### Authentication
+
+Routes:
+
+```text
+/login
+/register
+```
+
+Features:
+
+- Customer registration.
+- JWT authentication.
+- Role-aware access.
+- Administrator provisioning through trusted database operations.
+
+---
+
+## Learning Objectives
+
+This project demonstrates practical backend engineering concepts:
+
+- Clean Architecture in ASP.NET Core.
+- PostgreSQL transactions and atomic updates.
+- Optimistic concurrency using EF Core.
+- Redis distributed coordination.
+- Idempotent REST API design.
+- Race-condition identification and prevention.
+- Domain-driven order state machines.
+- JWT authentication and authorization.
+- Integration and concurrency testing.
+- Docker-based application deployment.
+
+The goal is to demonstrate how common backend consistency problems can be modeled, investigated, tested, and mitigated using modern .NET technologies.
+
+---
+
+## Disclaimer
+
+OrderFlow is an educational portfolio and starter/reference implementation.
+
+It demonstrates selected engineering patterns but does not guarantee production readiness, security certification, or correctness under every possible failure scenario.
+
+Before production deployment, conduct an independent security review, introduce versioned database migrations, configure monitoring and recovery procedures, and test the system under realistic infrastructure failures.
+
+---
+
+**Built with C#, .NET 10, ASP.NET Core, Blazor, PostgreSQL, Redis, and Docker.**
